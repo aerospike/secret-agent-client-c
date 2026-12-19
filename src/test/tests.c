@@ -61,6 +61,11 @@
 #define LEAK_SECRET "s3cr3t-value"
 #define LEAK_SECRET_B64 "czNjcjN0LXZhbHVl"
 
+// served only by test_secret_copies_wiped, so no other test leaves a copy
+#define WIPE_SECRET "w1pe-th1s-9Qz"
+#define WIPE_SECRET_B64 "dzFwZS10aDFzLTlReg=="
+#define WIPE_RESPONSE "{\"SecretValue\":\"" WIPE_SECRET_B64 "\"}"
+
 #define TEST_TIMEOUT_S 30
 #define KICK_MAX_MS 2000
 #define CONNECT_TIMEOUT_MS 500
@@ -77,6 +82,8 @@ typedef struct fake_agent_s {
 	const char* response;
 	int delay_ms;
 	size_t truncate_reply_at;
+	// for a response with a NUL byte; 0 means strlen(response)
+	size_t response_len;
 	size_t chunk_len;
 	int hold_open_ms;
 	char sni[256];
@@ -132,6 +139,33 @@ read(int fd, void* buf, size_t n)
 
 	return real_read(fd, buf, n);
 }
+
+#ifdef __GLIBC__
+#include <malloc.h>
+
+extern void __libc_free(void* p);
+
+static volatile bool g_scan_frees;
+static int g_secret_frees;
+
+// The library, and jansson and OpenSSL, free through here. While g_scan_frees
+// is set, counts the main thread's freed blocks that still hold WIPE_SECRET or
+// its base64. The fake agent's thread is left out: it holds the secret too.
+void
+free(void* p)
+{
+	if (p != NULL && g_scan_frees && pthread_equal(pthread_self(), g_main_thread)) {
+		size_t n = malloc_usable_size(p);
+
+		if (memmem(p, n, WIPE_SECRET, sizeof(WIPE_SECRET) - 1) != NULL ||
+				memmem(p, n, WIPE_SECRET_B64, sizeof(WIPE_SECRET_B64) - 1) != NULL) {
+			g_secret_frees++;
+		}
+	}
+
+	__libc_free(p);
+}
+#endif
 
 void mylog(const char* format, ...)
 {
@@ -324,7 +358,7 @@ agent_answer(fake_agent* a, int fd, SSL* ssl)
 	snprintf(a->key, sizeof(a->key), "%s", key);
 	json_decref(doc);
 
-	size_t len = strlen(a->response);
+	size_t len = a->response_len != 0 ? a->response_len : strlen(a->response);
 
 	usleep((useconds_t)a->delay_ms * 1000);
 
@@ -1690,6 +1724,109 @@ void test_no_fd_leak()
 	assert(after == before);
 }
 
+void test_sa_wipe()
+{
+	char buf[] = "abc";
+
+	sa_wipe(buf, 3);
+	assert(buf[0] == 0 && buf[1] == 0 && buf[2] == 0);
+}
+
+#ifdef __GLIBC__
+// Fetches WIPE_SECRET from a fake agent serving response, cut short at
+// truncate_at if it's not 0, and returns how many blocks freed meanwhile still
+// held the secret or its base64.
+static int
+secret_frees(const char* cert, const char* response, size_t truncate_at, bool ok)
+{
+	fake_agent a;
+	bool started = agent_start(&a, "127.0.0.1", cert, response);
+	assert(started);
+	a.truncate_reply_at = truncate_at;
+
+	char* ca_string = cert != NULL ? readCertFile("ca") : NULL;
+	sa_cfg cfg;
+	sa_cfg_init(&cfg);
+	cfg.addr = "127.0.0.1";
+	cfg.port = a.port;
+	cfg.timeout = 2000;
+	cfg.tls.enabled = cert != NULL;
+	cfg.tls.ca_string = ca_string;
+
+	sa_client c;
+	sa_client_init(&c, &cfg);
+	sa_set_log_function(&mylog);
+	sa_init_openssl();
+
+	size_t size = 0;
+	uint8_t* secret = NULL;
+
+	g_secret_frees = 0;
+	g_scan_frees = true;
+	sa_err err = sa_secret_get_bytes(&c, "secrets:pass:pass", &secret, &size);
+
+	if (err.code == SA_OK) {
+		assert(size == sizeof(WIPE_SECRET) - 1);
+		assert(memcmp(secret, WIPE_SECRET, size) == 0);
+		sa_wipe(secret, size);
+		free(secret);
+	}
+
+	g_scan_frees = false;
+	agent_stop(&a);
+	free(ca_string);
+
+	assert((err.code == SA_OK) == ok);
+	return g_secret_frees;
+}
+#endif
+
+// No block the client frees still holds the secret or its base64: not the
+// reply, not jansson's copies, not a reply cut short or a secret that isn't
+// valid base64, and over TLS, not OpenSSL's decrypted record.
+void test_secret_copies_wiped()
+{
+#ifndef __GLIBC__
+	skip("free() can be interposed only on glibc");
+#else
+	// the check itself: a block freed as it is counts
+	char* copy = strdup(WIPE_SECRET_B64);
+	g_secret_frees = 0;
+	g_scan_frees = true;
+	free(copy);
+	g_scan_frees = false;
+	assert(g_secret_frees == 1);
+
+	assert(secret_frees(NULL, WIPE_RESPONSE, 0, true) == 0);
+	assert(secret_frees(NULL, WIPE_RESPONSE,
+			SA_HEADER_SIZE + strlen(WIPE_RESPONSE) - 1, false) == 0);
+	assert(secret_frees(NULL, "{\"SecretValue\":\"" WIPE_SECRET_B64 "!\"}", 0,
+			false) == 0);
+
+#ifdef SSL_OP_CLEANSE_PLAINTEXT
+	assert(secret_frees("agent", WIPE_RESPONSE, 0, true) == 0);
+#else
+	skip("OpenSSL has no SSL_OP_CLEANSE_PLAINTEXT");
+#endif
+#endif
+}
+
+// A reply with a NUL byte isn't JSON, and is refused before it's parsed.
+void test_reply_with_nul_refused()
+{
+	static const char response[] = "{\"SecretValue\":\"MTI3\0LjAuMC4x\"}";
+	fake_agent a;
+	bool started = agent_start(&a, "127.0.0.1", NULL, response);
+	assert(started);
+	a.response_len = sizeof(response) - 1;
+
+	sa_err err = fetch("127.0.0.1", a.port, NULL, false, 2000, "secrets:pass:pass");
+	agent_stop(&a);
+
+	assert(err.code == SA_FAILED_INTERNAL);
+	assert(strstr(g_log, "ERR: response contains a NUL byte\n") != NULL);
+}
+
 typedef void (*test_func)();
 
 static void
@@ -1767,6 +1904,9 @@ int main(int argc, char const *argv[])
 	run_test(&test_tls_handshake_wait_timeout, "test_tls_handshake_wait_timeout");
 	run_test(&test_tls_handshake_after_slow_connect, "test_tls_handshake_after_slow_connect");
 	run_test(&test_no_fd_leak, "test_no_fd_leak");
+	run_test(&test_sa_wipe, "test_sa_wipe");
+	run_test(&test_secret_copies_wiped, "test_secret_copies_wiped");
+	run_test(&test_reply_with_nul_refused, "test_reply_with_nul_refused");
 
 	printf("TESTS SUCCEEDED%s%s\n", g_skipped[0] != '\0' ? ", skipped: " : "", g_skipped);
 

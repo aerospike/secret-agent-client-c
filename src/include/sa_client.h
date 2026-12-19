@@ -74,9 +74,13 @@ sa_client_new(sa_cfg* cfg);
  * c should be a pointer to an initialised sa_client.
  * path is the secret path, the format is, "secrets:<resource_key>:<secret_key>".
  * r is a result parameter, which is filled in with the secret value.
- * On success, r is heap allocated. The caller is responsible for freeing r.
+ * On success, r is heap allocated. The caller is responsible for wiping and
+ * freeing r. The client wipes its own copies of the secret before it frees
+ * them, and asks OpenSSL to wipe its decrypted copy (OpenSSL 3.0 and later).
  * size_r is a result parameter, which is filled in with the size of the secret value.
  * Return value is an sa_err, set to SA_OK on success and any other value on failure.
+ * While it parses the agent's reply, it replaces jansson's allocator, which is
+ * global, so nothing else may use jansson at the same time.
 */
 sa_err
 sa_secret_get_bytes(const sa_client* c, const char* path, uint8_t** r, size_t* size_r);
