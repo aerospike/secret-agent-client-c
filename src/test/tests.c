@@ -1421,16 +1421,28 @@ void test_read_eintr()
 	assert(g_signals > 1);
 }
 
-// A name with a scope isn't an IP address, so it's checked as a host name. Some
-// OpenSSL releases, as on the macos-15 runner, refuse the name itself; others,
-// such as 3.0, take it and the certificate doesn't match. Either way the
-// connection is refused.
+// A host name that can't match a certificate, such as one with a scope or a
+// trailing dot, is refused. Some OpenSSL releases, as on the macos-15 runner,
+// refuse the name when it's set; others, such as 3.0, take it and the
+// certificate doesn't match. Either way the connection is refused. With fetch
+// set, the name is connected to through the agent at 127.0.0.1, so it must
+// resolve there.
 static void
-scoped_name_refused(const char* host)
+peer_name_refused(const char* host, bool fetch_it)
 {
 	fake_agent a;
+	sa_err err;
 	g_log[0] = 0;
-	sa_err err = handshake_as(host, "agent", &a);
+
+	if (fetch_it) {
+		bool started = agent_start(&a, "127.0.0.1", "agent", SECRET_RESPONSE);
+		assert(started);
+		err = fetch(host, a.port, "ca", true, 3000, "secrets:pass:pass");
+		agent_stop(&a);
+	}
+	else {
+		err = handshake_as(host, "agent", &a);
+	}
 
 	char set_line[256];
 	snprintf(set_line, sizeof(set_line), "ERR: unable to set TLS peer name: %s\n", host);
@@ -1452,15 +1464,15 @@ void test_tls_peer_name_forms()
 	handshake_case("127.0.0.1", "agent", X509_V_OK, "");
 	handshake_case("::1", "agent", X509_V_OK, "");
 	handshake_case("::ffff:127.0.0.1", "agent", X509_V_ERR_IP_ADDRESS_MISMATCH, NULL);
-	scoped_name_refused("127.0.0.1%lo");
-	scoped_name_refused("localhost%lo");
+	peer_name_refused("127.0.0.1%lo", false);
+	peer_name_refused("localhost%lo", false);
 }
 
 // A name with a trailing dot is checked as a DNS name as is, so it does not match.
 void test_tls_trailing_dot()
 {
-	handshake_case("localhost.", "agent", X509_V_ERR_HOSTNAME_MISMATCH, NULL);
-	handshake_case("127.0.0.1.", "agent", X509_V_ERR_HOSTNAME_MISMATCH, NULL);
+	peer_name_refused("localhost.", false);
+	peer_name_refused("127.0.0.1.", false);
 
 	// "127.0.0.1." is not numeric to getaddrinfo, so resolving it depends on DNS.
 	struct addrinfo* res;
@@ -1471,7 +1483,7 @@ void test_tls_trailing_dot()
 	}
 
 	freeaddrinfo(res);
-	tls_case("127.0.0.1", "agent", "127.0.0.1.", "ca", X509_V_ERR_HOSTNAME_MISMATCH, NULL);
+	peer_name_refused("127.0.0.1.", true);
 }
 
 // An IPv6 literal with a zone is not an IP literal to the certificate check, so TLS fails.
