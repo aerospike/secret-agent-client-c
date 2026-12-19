@@ -80,7 +80,10 @@ sa_client_new(sa_cfg* cfg);
  * size_r is a result parameter, which is filled in with the size of the secret value.
  * Return value is an sa_err, set to SA_OK on success and any other value on failure.
  * While it parses the agent's reply, it replaces jansson's allocator, which is
- * global, so nothing else may use jansson at the same time.
+ * global. The library serializes its own use of jansson (building the request,
+ * and the swap and parse), while connects and network I/O still run
+ * concurrently; nothing else in the process may use jansson while a secret is
+ * fetched.
 */
 sa_err
 sa_secret_get_bytes(const sa_client* c, const char* path, uint8_t** r, size_t* size_r);

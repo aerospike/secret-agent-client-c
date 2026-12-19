@@ -101,7 +101,7 @@ sa_secret_get_bytes(const sa_client* c, const char* path, uint8_t** r, size_t* s
 	sa_socket_destroy(sock);
 
 	if (err.code != SA_OK) {
-		sa_g_log_function("ERR: empty secret json response");
+		sa_g_log_function("ERR: failed to get secret response");
 		return err;
 	}
 

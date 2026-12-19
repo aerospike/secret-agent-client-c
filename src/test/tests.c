@@ -54,6 +54,26 @@
 #define SA_MAGIC 0x51dec1cc
 #define SA_HEADER_SIZE 8
 
+#ifndef __has_feature
+#define __has_feature(x) 0
+#endif
+
+// A sanitizer intercepts free() and owns malloc(), so the test's free() can't
+// hand its blocks to glibc.
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__) || \
+		__has_feature(address_sanitizer) || __has_feature(thread_sanitizer) || \
+		__has_feature(memory_sanitizer) || __has_feature(hwaddress_sanitizer)
+#define SA_TEST_SANITIZER 1
+#else
+#define SA_TEST_SANITIZER 0
+#endif
+
+#if defined(__GLIBC__) && ! SA_TEST_SANITIZER
+#define SA_TEST_SCAN_FREES 1
+#else
+#define SA_TEST_SCAN_FREES 0
+#endif
+
 #define SECRET "127.0.0.1"
 #define SECRET_RESPONSE "{\"SecretValue\":\"MTI3LjAuMC4x\"}"
 #define ERROR_RESPONSE "{\"Error\":\"fakesecret not present in file\"}"
@@ -140,25 +160,43 @@ read(int fd, void* buf, size_t n)
 	return real_read(fd, buf, n);
 }
 
-#ifdef __GLIBC__
+#if SA_TEST_SCAN_FREES
 #include <malloc.h>
 
 extern void __libc_free(void* p);
 
+// a block holding this many bytes in a row of the secret or its base64 counts,
+// so that a wipe of only part of a copy is caught
+#define SCAN_WINDOW 8
+
 static volatile bool g_scan_frees;
 static int g_secret_frees;
 
+static bool
+holds_part_of(const void* p, size_t n, const char* s)
+{
+	size_t len = strlen(s);
+
+	for (size_t i = 0; i + SCAN_WINDOW <= len; i++) {
+		if (memmem(p, n, s + i, SCAN_WINDOW) != NULL) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
 // The library, and jansson and OpenSSL, free through here. While g_scan_frees
-// is set, counts the main thread's freed blocks that still hold WIPE_SECRET or
-// its base64. The fake agent's thread is left out: it holds the secret too.
+// is set, counts the main thread's freed blocks that still hold part of
+// WIPE_SECRET or of its base64. The fake agent's thread is left out: it holds
+// the secret too.
 void
 free(void* p)
 {
 	if (p != NULL && g_scan_frees && pthread_equal(pthread_self(), g_main_thread)) {
 		size_t n = malloc_usable_size(p);
 
-		if (memmem(p, n, WIPE_SECRET, sizeof(WIPE_SECRET) - 1) != NULL ||
-				memmem(p, n, WIPE_SECRET_B64, sizeof(WIPE_SECRET_B64) - 1) != NULL) {
+		if (holds_part_of(p, n, WIPE_SECRET) || holds_part_of(p, n, WIPE_SECRET_B64)) {
 			g_secret_frees++;
 		}
 	}
@@ -924,7 +962,7 @@ truncated_reply_case(const char* cert, size_t cut_at, size_t chunk_len)
 	const char* const expected[] = {
 		tls ? "ERR: SSL_read*" : closed_line,
 		read_line,
-		"ERR: empty secret json response"
+		"ERR: failed to get secret response"
 	};
 
 	char want[256];
@@ -1087,7 +1125,7 @@ void test_request_write_failure_log()
 		"ERR: socket poll failed on write, return value: *",
 		"ERR: no sockets ready, revent: *",
 		"ERR: failed asking for secret",
-		"ERR: empty secret json response"
+		"ERR: failed to get secret response"
 	};
 
 	assert(err.code != SA_OK);
@@ -1316,7 +1354,7 @@ read_timeout_case(const char* cert, const char* poll_line)
 		"ERR: socket poll timed out",
 		poll_line,
 		"ERR: failed reading secret header",
-		"ERR: empty secret json response"
+		"ERR: failed to get secret response"
 	};
 
 	assert(err.code == SA_FAILED_TIMEOUT);
@@ -1769,16 +1807,18 @@ void test_sa_wipe()
 	assert(buf[0] == 0 && buf[1] == 0 && buf[2] == 0);
 }
 
-#ifdef __GLIBC__
-// Fetches WIPE_SECRET from a fake agent serving response, cut short at
-// truncate_at if it's not 0, and returns how many blocks freed meanwhile still
-// held the secret or its base64.
+#if SA_TEST_SCAN_FREES
+// Fetches WIPE_SECRET from a fake agent serving response_len bytes of response
+// (strlen(response) if 0), cut short at truncate_at if it's not 0, and returns
+// how many blocks freed meanwhile still held part of the secret or its base64.
 static int
-secret_frees(const char* cert, const char* response, size_t truncate_at, bool ok)
+secret_frees(const char* cert, const char* response, size_t response_len, size_t truncate_at,
+		bool ok)
 {
 	fake_agent a;
 	bool started = agent_start(&a, "127.0.0.1", cert, response);
 	assert(started);
+	a.response_len = response_len;
 	a.truncate_reply_at = truncate_at;
 
 	char* ca_string = cert != NULL ? readCertFile("ca") : NULL;
@@ -1818,33 +1858,55 @@ secret_frees(const char* cert, const char* response, size_t truncate_at, bool ok
 }
 #endif
 
-// No block the client frees still holds the secret or its base64: not the
-// reply, not jansson's copies, not a reply cut short or a secret that isn't
-// valid base64, and over TLS, not OpenSSL's decrypted record.
+// No block the client frees still holds part of the secret or its base64: not
+// the reply, not jansson's copies, not a reply cut short, a reply with a NUL
+// byte, or a secret that isn't valid base64.
 void test_secret_copies_wiped()
 {
-#ifndef __GLIBC__
+#if SA_TEST_SANITIZER
+	skip("free() is not interposed under a sanitizer");
+#elif ! SA_TEST_SCAN_FREES
 	skip("free() can be interposed only on glibc");
 #else
-	// the check itself: a block freed as it is counts
-	char* copy = strdup(WIPE_SECRET_B64);
-	g_secret_frees = 0;
-	g_scan_frees = true;
-	free(copy);
-	g_scan_frees = false;
-	assert(g_secret_frees == 1);
+	// the check itself: a block freed as it is counts, and so does one that
+	// holds only the tail of the base64, as a wipe of half a copy leaves it
+	static const char* const freed_as_is[] = {
+		WIPE_SECRET_B64,
+		WIPE_SECRET_B64 + sizeof(WIPE_SECRET_B64) - 1 - 10
+	};
 
-	assert(secret_frees(NULL, WIPE_RESPONSE, 0, true) == 0);
-	assert(secret_frees(NULL, WIPE_RESPONSE,
+	for (size_t i = 0; i < sizeof(freed_as_is) / sizeof(freed_as_is[0]); i++) {
+		char* copy = strdup(freed_as_is[i]);
+		g_secret_frees = 0;
+		g_scan_frees = true;
+		free(copy);
+		g_scan_frees = false;
+		assert(g_secret_frees == 1);
+	}
+
+	static const char nul_response[] = "{\"SecretValue\":\"" WIPE_SECRET_B64 "\"}\0";
+
+	assert(secret_frees(NULL, WIPE_RESPONSE, 0, 0, true) == 0);
+	assert(secret_frees(NULL, WIPE_RESPONSE, 0,
 			SA_HEADER_SIZE + strlen(WIPE_RESPONSE) - 1, false) == 0);
-	assert(secret_frees(NULL, "{\"SecretValue\":\"" WIPE_SECRET_B64 "!\"}", 0,
+	assert(secret_frees(NULL, nul_response, sizeof(nul_response) - 1, 0, false) == 0);
+	assert(secret_frees(NULL, "{\"SecretValue\":\"" WIPE_SECRET_B64 "!\"}", 0, 0,
 			false) == 0);
-
-#ifdef SSL_OP_CLEANSE_PLAINTEXT
-	assert(secret_frees("agent", WIPE_RESPONSE, 0, true) == 0);
-#else
-	skip("OpenSSL has no SSL_OP_CLEANSE_PLAINTEXT");
 #endif
+}
+
+// Over TLS, no block the client frees still holds part of the secret or its
+// base64, not OpenSSL's decrypted record either.
+void test_tls_secret_copies_wiped()
+{
+#if SA_TEST_SANITIZER
+	skip("free() is not interposed under a sanitizer");
+#elif ! SA_TEST_SCAN_FREES
+	skip("free() can be interposed only on glibc");
+#elif !defined(SSL_OP_CLEANSE_PLAINTEXT)
+	skip("OpenSSL has no SSL_OP_CLEANSE_PLAINTEXT");
+#else
+	assert(secret_frees("agent", WIPE_RESPONSE, 0, 0, true) == 0);
 #endif
 }
 
@@ -1862,6 +1924,150 @@ void test_reply_with_nul_refused()
 
 	assert(err.code == SA_FAILED_INTERNAL);
 	assert(strstr(g_log, "ERR: response contains a NUL byte\n") != NULL);
+	// the reply wasn't empty
+	assert(strstr(g_log, "empty secret json response") == NULL);
+}
+
+#define PARSE_ROUNDS 5000
+
+static void*
+parse_rounds(void* arg)
+{
+	(void)arg;
+
+	for (int i = 0; i < PARSE_ROUNDS; i++) {
+		size_t size = 0;
+		uint8_t* secret = sa_parse_json(SECRET_RESPONSE, &size);
+
+		assert(secret != NULL);
+		assert(size == sizeof(SECRET) - 1);
+		assert(memcmp(secret, SECRET, size) == 0);
+		sa_wipe(secret, size);
+		free(secret);
+	}
+
+	return NULL;
+}
+
+// sa_parse_json() swaps jansson's global allocator while it runs. Two threads
+// parsing at once each get the secret, and leave jansson's allocator as it was.
+void test_concurrent_parse()
+{
+	json_malloc_t malloc_before;
+	json_free_t free_before;
+	json_get_alloc_funcs(&malloc_before, &free_before);
+
+	sa_set_log_function(&mylog);
+
+	pthread_t threads[2];
+
+	for (size_t i = 0; i < sizeof(threads) / sizeof(threads[0]); i++) {
+		int rv = pthread_create(&threads[i], NULL, parse_rounds, NULL);
+		assert(rv == 0);
+	}
+
+	for (size_t i = 0; i < sizeof(threads) / sizeof(threads[0]); i++) {
+		int rv = pthread_join(threads[i], NULL);
+		assert(rv == 0);
+	}
+
+	json_malloc_t malloc_after;
+	json_free_t free_after;
+	json_get_alloc_funcs(&malloc_after, &free_after);
+
+	assert(malloc_after == malloc_before && free_after == free_before);
+}
+
+#define REQUEST_ROUNDS 2000
+#define REQUEST_BODY "{\"Resource\":\"pass\",\"SecretKey\":\"pass\"}"
+
+static volatile bool g_stop_parsing;
+
+static void*
+parse_until_stopped(void* arg)
+{
+	(void)arg;
+
+	while (!g_stop_parsing) {
+		size_t size = 0;
+		uint8_t* secret = sa_parse_json(SECRET_RESPONSE, &size);
+
+		assert(secret != NULL);
+		assert(size == sizeof(SECRET) - 1);
+		sa_wipe(secret, size);
+		free(secret);
+	}
+
+	return NULL;
+}
+
+// sa_request_secret() builds the request with jansson. While other threads
+// parse, and swap jansson's allocator, each request is still built and sent.
+void test_request_during_parse()
+{
+	int sv[2];
+	int rv = socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
+	assert(rv == 0);
+	fcntl(sv[0], F_SETFL, fcntl(sv[0], F_GETFL) | O_NONBLOCK);
+
+	sa_tls_cfg tls;
+	sa_tls_cfg_init(&tls);
+
+	sa_socket sock = {
+		.fd = sv[0],
+		.ssl = NULL,
+		.tls_cfg = &tls
+	};
+
+	sa_set_log_function(&mylog);
+	g_stop_parsing = false;
+
+	pthread_t threads[2];
+
+	for (size_t i = 0; i < sizeof(threads) / sizeof(threads[0]); i++) {
+		rv = pthread_create(&threads[i], NULL, parse_until_stopped, NULL);
+		assert(rv == 0);
+	}
+
+	uint32_t reply_header[2] = { htonl(SA_MAGIC), htonl(sizeof(SECRET_RESPONSE) - 1) };
+	char reply[sizeof(reply_header) + sizeof(SECRET_RESPONSE) - 1];
+	memcpy(reply, reply_header, sizeof(reply_header));
+	memcpy(reply + sizeof(reply_header), SECRET_RESPONSE, sizeof(SECRET_RESPONSE) - 1);
+
+	for (int i = 0; i < REQUEST_ROUNDS; i++) {
+		// the reply waits in the socket, so no agent thread uses jansson
+		bool sent = agent_io(sv[1], NULL, reply, sizeof(reply), true);
+		assert(sent);
+
+		char* resp = NULL;
+		sa_err err = sa_request_secret(&resp, &sock, "pass", 4, "pass", 4, 2000);
+
+		assert(err.code == SA_OK);
+		assert(strcmp(resp, SECRET_RESPONSE) == 0);
+		free(resp);
+
+		uint32_t req_header[2];
+		char req[sizeof(REQUEST_BODY)];
+
+		bool got = agent_io(sv[1], NULL, req_header, sizeof(req_header), false);
+		assert(got);
+		assert(ntohl(req_header[0]) == SA_MAGIC);
+		assert(ntohl(req_header[1]) == sizeof(REQUEST_BODY) - 1);
+		got = agent_io(sv[1], NULL, req, sizeof(REQUEST_BODY) - 1, false);
+		assert(got);
+		assert(memcmp(req, REQUEST_BODY, sizeof(REQUEST_BODY) - 1) == 0);
+	}
+
+	g_stop_parsing = true;
+
+	for (size_t i = 0; i < sizeof(threads) / sizeof(threads[0]); i++) {
+		rv = pthread_join(threads[i], NULL);
+		assert(rv == 0);
+	}
+
+	close(sv[0]);
+	close(sv[1]);
+	assert(g_log[0] == 0);
 }
 
 typedef void (*test_func)();
@@ -1943,7 +2149,10 @@ int main(int argc, char const *argv[])
 	run_test(&test_no_fd_leak, "test_no_fd_leak");
 	run_test(&test_sa_wipe, "test_sa_wipe");
 	run_test(&test_secret_copies_wiped, "test_secret_copies_wiped");
+	run_test(&test_tls_secret_copies_wiped, "test_tls_secret_copies_wiped");
 	run_test(&test_reply_with_nul_refused, "test_reply_with_nul_refused");
+	run_test(&test_concurrent_parse, "test_concurrent_parse");
+	run_test(&test_request_during_parse, "test_request_during_parse");
 
 	printf("TESTS SUCCEEDED%s%s\n", g_skipped[0] != '\0' ? ", skipped: " : "", g_skipped);
 

@@ -36,6 +36,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
+#include <pthread.h>
 
 #include "jansson.h"
 
@@ -63,6 +64,10 @@ static const char TRAILING_WHITESPACE[] = " \t\n\r\f\v";
 static json_malloc_t g_prev_malloc;
 static json_free_t g_prev_free;
 
+// Serializes the library's own use of jansson, so that no fetch swaps the
+// allocator while another allocates or frees.
+static pthread_mutex_t g_json_lock = PTHREAD_MUTEX_INITIALIZER;
+
 //==========================================================
 // Forward declarations.
 //
@@ -82,12 +87,16 @@ sa_request_secret(char** resp, sa_socket* sock, const char* rsrc_substr, uint32_
 	sa_err err;
 	err.code = SA_OK;
 
+	pthread_mutex_lock(&g_json_lock);
+
 	json_t* doc = rsrc_substr_len == 0 ?
 			json_pack("{s:s%}", "SecretKey", secret_key, (size_t)secret_key_len) :
 			json_pack("{s:s%, s:s%}", "Resource", rsrc_substr, (size_t)rsrc_substr_len,
 					"SecretKey", secret_key, (size_t)secret_key_len);
 	char* json = doc != NULL ? json_dumps(doc, JSON_COMPACT) : NULL;
 	json_decref(doc);
+
+	pthread_mutex_unlock(&g_json_lock);
 
 	if (json == NULL) {
 		sa_g_log_function("ERR: failed to build request JSON");
@@ -173,8 +182,8 @@ sa_request_secret(char** resp, sa_socket* sock, const char* rsrc_substr, uint32_
 	return err;
 }
 
-// Not thread safe: jansson's allocator is global, so nothing else may use
-// jansson while this runs, as nothing does while a tool reads its options.
+// jansson's allocator is global: the library serializes its own use of jansson,
+// and nothing else in the process may use jansson while a secret is fetched.
 uint8_t*
 sa_parse_json(const char* json_buf, size_t* size_r)
 {
@@ -182,12 +191,16 @@ sa_parse_json(const char* json_buf, size_t* size_r)
 		return NULL;
 	}
 
+	pthread_mutex_lock(&g_json_lock);
+
 	json_get_alloc_funcs(&g_prev_malloc, &g_prev_free);
 	json_set_alloc_funcs(wiping_malloc, wiping_free);
 
 	uint8_t* buf = parse_json(json_buf, size_r);
 
 	json_set_alloc_funcs(g_prev_malloc, g_prev_free);
+
+	pthread_mutex_unlock(&g_json_lock);
 	return buf;
 }
 
@@ -306,6 +319,7 @@ parse_json(const char* json_buf, size_t* size_r)
 	if (! sa_b64_validate_and_decode(payload_str, (uint32_t)payload_len, buf,
 			&size)) {
 		sa_g_log_function("ERR: failed to base64-decode secret");
+		// decoding validates before it writes, so this is a guard
 		sa_wipe(buf, buf_size);
 		free(buf);
 		json_decref(doc);
