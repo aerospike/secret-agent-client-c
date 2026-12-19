@@ -1421,14 +1421,39 @@ void test_read_eintr()
 	assert(g_signals > 1);
 }
 
+// A name with a scope isn't an IP address, so it's checked as a host name. Some
+// OpenSSL releases, as on the macos-15 runner, refuse the name itself; others,
+// such as 3.0, take it and the certificate doesn't match. Either way the
+// connection is refused.
+static void
+scoped_name_refused(const char* host)
+{
+	fake_agent a;
+	g_log[0] = 0;
+	sa_err err = handshake_as(host, "agent", &a);
+
+	char set_line[256];
+	snprintf(set_line, sizeof(set_line), "ERR: unable to set TLS peer name: %s\n", host);
+
+	char verify_line[256];
+	snprintf(verify_line, sizeof(verify_line),
+			"ERR: SSL_connect certificate verify failed: %s (%ld)\n",
+			X509_verify_cert_error_string(X509_V_ERR_HOSTNAME_MISMATCH),
+			(long)X509_V_ERR_HOSTNAME_MISMATCH);
+
+	assert(err.code == SA_FAILED_INTERNAL);
+	assert(!a.answered);
+	assert(strstr(g_log, set_line) != NULL || strstr(g_log, verify_line) != NULL);
+}
+
 void test_tls_peer_name_forms()
 {
 	handshake_case("localhost", "agent", X509_V_OK, "localhost");
 	handshake_case("127.0.0.1", "agent", X509_V_OK, "");
 	handshake_case("::1", "agent", X509_V_OK, "");
 	handshake_case("::ffff:127.0.0.1", "agent", X509_V_ERR_IP_ADDRESS_MISMATCH, NULL);
-	handshake_case("127.0.0.1%lo", "agent", X509_V_ERR_HOSTNAME_MISMATCH, NULL);
-	handshake_case("localhost%lo", "agent", X509_V_ERR_HOSTNAME_MISMATCH, NULL);
+	scoped_name_refused("127.0.0.1%lo");
+	scoped_name_refused("localhost%lo");
 }
 
 // A name with a trailing dot is checked as a DNS name as is, so it does not match.
