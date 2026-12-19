@@ -93,6 +93,13 @@ sa_wrap_socket(sa_socket* sock, const char* host)
 		return -1;
 	}
 
+#ifdef SSL_OP_CLEANSE_PLAINTEXT
+	// the agent's reply holds the secret: have OpenSSL wipe its copy of the
+	// decrypted record once it's read, rather than free it as it is. OpenSSL
+	// 1.1.1 (EL 8) has no such option.
+	SSL_set_options(ssl, SSL_OP_CLEANSE_PLAINTEXT);
+#endif
+
 	if (!tls_set_peer_name(ssl, host)) {
 		SSL_free(ssl);
 		sa_g_log_function("ERR: unable to set TLS peer name: %s", host);

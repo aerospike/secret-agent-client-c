@@ -22,6 +22,14 @@ Request secrets using `sa_secret_get_bytes()`.
 **_NOTE:_**  Returned secrets always have an extra byte added to the end in case they are strings
 and the caller needs to null terminate them. Secrets are not automatically null terminated.
 
+The caller wipes the secret, for example with `sa_wipe()` from sa_secrets.h, and frees it.
+The client wipes its own copies of the secret before it frees them, and over TLS asks OpenSSL to
+wipe its decrypted copy, which needs OpenSSL 3.0 or later (1.1.1 cannot).
+While it parses the agent's reply, the client replaces jansson's allocator, which is global.
+The library serializes its own use of jansson (building the request, and the swap and parse),
+while connects and network I/O still run concurrently; nothing else in the process may use
+jansson while a secret is fetched.
+
 Logging is disabled by default but can be enabled by passing a
 pointer to a function of type `sa_log_func` to the `sa_set_log_function` function.
 Log lines do not include request or response bytes, except the error message the agent returns
@@ -76,6 +84,9 @@ Main.
     // null terminate the secret for use as a string
     secret[result_size] = 0;
     printf("secret: %s\n", (char*)secret);
+
+    // sa_wipe() is declared in sa_secrets.h
+    sa_wipe(secret, result_size + 1);
     free(secret);
 ```
 
@@ -115,6 +126,9 @@ See [TLS certificate verification](#tls-certificate-verification).
     // null terminate the secret for use as a string
     secret[result_size] = 0;
     printf("secret: %s\n", (char*)secret);
+
+    // sa_wipe() is declared in sa_secrets.h
+    sa_wipe(secret, result_size + 1);
     free(secret);
 ```
 

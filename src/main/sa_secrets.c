@@ -36,6 +36,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
+#include <pthread.h>
 
 #include "jansson.h"
 
@@ -54,6 +55,27 @@
 
 static const char TRAILING_WHITESPACE[] = " \t\n\r\f\v";
 
+// While sa_parse_json() runs, jansson allocates through these, which keep each
+// block's size in a header in front of it, so that every block jansson frees
+// is wiped first: its lexer buffers and its string values hold the secret in
+// base64. The header keeps the block's alignment.
+#define SA_ALLOC_HEADER 16
+
+static json_malloc_t g_prev_malloc;
+static json_free_t g_prev_free;
+
+// Serializes the library's own use of jansson, so that no fetch swaps the
+// allocator while another allocates or frees.
+static pthread_mutex_t g_json_lock = PTHREAD_MUTEX_INITIALIZER;
+
+//==========================================================
+// Forward declarations.
+//
+
+static void* wiping_malloc(size_t size);
+static void wiping_free(void* ptr);
+static uint8_t* parse_json(const char* json_buf, size_t* size_r);
+
 //==========================================================
 // Public API.
 //
@@ -65,12 +87,16 @@ sa_request_secret(char** resp, sa_socket* sock, const char* rsrc_substr, uint32_
 	sa_err err;
 	err.code = SA_OK;
 
+	pthread_mutex_lock(&g_json_lock);
+
 	json_t* doc = rsrc_substr_len == 0 ?
 			json_pack("{s:s%}", "SecretKey", secret_key, (size_t)secret_key_len) :
 			json_pack("{s:s%, s:s%}", "Resource", rsrc_substr, (size_t)rsrc_substr_len,
 					"SecretKey", secret_key, (size_t)secret_key_len);
 	char* json = doc != NULL ? json_dumps(doc, JSON_COMPACT) : NULL;
 	json_decref(doc);
+
+	pthread_mutex_unlock(&g_json_lock);
 
 	if (json == NULL) {
 		sa_g_log_function("ERR: failed to build request JSON");
@@ -136,7 +162,17 @@ sa_request_secret(char** resp, sa_socket* sock, const char* rsrc_substr, uint32_
 	err = sa_read_n_bytes(sock, recv_json_sz, recv_json, timeout_ms);
 	if (err.code != SA_OK) {
 		sa_g_log_function("ERR: failed reading secret");
+		sa_wipe(recv_json, recv_json_sz + 1);
 		free(recv_json);
+		return err;
+	}
+
+	// JSON has no NUL byte, and the caller wipes the reply up to its first one
+	if (memchr(recv_json, '\0', recv_json_sz) != NULL) {
+		sa_g_log_function("ERR: response contains a NUL byte");
+		sa_wipe(recv_json, recv_json_sz + 1);
+		free(recv_json);
+		err.code = SA_FAILED_INTERNAL;
 		return err;
 	}
 
@@ -146,6 +182,8 @@ sa_request_secret(char** resp, sa_socket* sock, const char* rsrc_substr, uint32_
 	return err;
 }
 
+// jansson's allocator is global: the library serializes its own use of jansson,
+// and nothing else in the process may use jansson while a secret is fetched.
 uint8_t*
 sa_parse_json(const char* json_buf, size_t* size_r)
 {
@@ -153,6 +191,69 @@ sa_parse_json(const char* json_buf, size_t* size_r)
 		return NULL;
 	}
 
+	pthread_mutex_lock(&g_json_lock);
+
+	json_get_alloc_funcs(&g_prev_malloc, &g_prev_free);
+	json_set_alloc_funcs(wiping_malloc, wiping_free);
+
+	uint8_t* buf = parse_json(json_buf, size_r);
+
+	json_set_alloc_funcs(g_prev_malloc, g_prev_free);
+
+	pthread_mutex_unlock(&g_json_lock);
+	return buf;
+}
+
+void
+sa_wipe(void* p, size_t size)
+{
+	volatile uint8_t* v = (volatile uint8_t*)p;
+
+	while (size-- != 0) {
+		*v++ = 0;
+	}
+}
+
+//==========================================================
+// Local helpers.
+//
+
+static void*
+wiping_malloc(size_t size)
+{
+	if (size > SIZE_MAX - SA_ALLOC_HEADER) {
+		return NULL;
+	}
+
+	uint8_t* p = g_prev_malloc(size + SA_ALLOC_HEADER);
+
+	if (p == NULL) {
+		return NULL;
+	}
+
+	memcpy(p, &size, sizeof(size));
+	return p + SA_ALLOC_HEADER;
+}
+
+static void
+wiping_free(void* ptr)
+{
+	if (ptr == NULL) {
+		return;
+	}
+
+	uint8_t* p = (uint8_t*)ptr - SA_ALLOC_HEADER;
+	size_t size;
+
+	memcpy(&size, p, sizeof(size));
+	sa_wipe(ptr, size);
+	g_prev_free(p);
+}
+
+// Every block jansson allocates here is freed here, with doc
+static uint8_t*
+parse_json(const char* json_buf, size_t* size_r)
+{
 	json_error_t err;
 
 	json_t* doc = json_loads(json_buf, 0, &err);
@@ -206,11 +307,20 @@ sa_parse_json(const char* json_buf, size_t* size_r)
 	// Extra byte - if this is a string, the caller will add '\0'.
 	uint32_t size = sa_b64_decoded_buf_size((uint32_t)payload_len) + 1;
 
-	uint8_t* buf = malloc(size);
+	uint32_t buf_size = size;
+	uint8_t* buf = malloc(buf_size);
+
+	if (buf == NULL) {
+		sa_g_log_function("ERR: could not allocate memory for secret");
+		json_decref(doc);
+		return NULL;
+	}
 
 	if (! sa_b64_validate_and_decode(payload_str, (uint32_t)payload_len, buf,
 			&size)) {
 		sa_g_log_function("ERR: failed to base64-decode secret");
+		// decoding validates before it writes, so this is a guard
+		sa_wipe(buf, buf_size);
 		free(buf);
 		json_decref(doc);
 		return NULL;

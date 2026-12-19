@@ -22,6 +22,14 @@
 
 #include <stdint.h>
 
+// While it parses, it replaces jansson's allocator, which is global. The
+// library serializes its own use of jansson (building the request, and the swap
+// and parse); nothing else in the process may use jansson while a secret is
+// fetched.
 uint8_t* sa_parse_json(const char* json_buf, size_t* size_r);
+
+// Overwrites size bytes at p with zeros, in a way the compiler can't drop as a
+// dead store. For buffers that held a secret, before they're freed.
+void sa_wipe(void* p, size_t size);
 
 sa_err sa_request_secret(char** resp, sa_socket* sock, const char* rsrc_sub, uint32_t rsrc_sub_len, const char* secret_key, uint32_t secret_key_len, int timeout_ms);

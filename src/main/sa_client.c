@@ -101,11 +101,15 @@ sa_secret_get_bytes(const sa_client* c, const char* path, uint8_t** r, size_t* s
 	sa_socket_destroy(sock);
 
 	if (err.code != SA_OK) {
-		sa_g_log_function("ERR: empty secret json response");
+		sa_g_log_function("ERR: failed to get secret response");
 		return err;
 	}
 
 	uint8_t* buf = sa_parse_json(json_buf, size_r);
+
+	// the reply holds the secret in base64, and sa_request_secret() refuses a
+	// reply with a NUL byte, so strlen() covers it
+	sa_wipe(json_buf, strlen(json_buf));
 	free(json_buf);
 
 	if (buf == NULL) {
